@@ -1,1131 +1,420 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { useSafeAppsSDK } from '@safe-global/safe-apps-react-sdk'
+import { ethers } from 'ethers'
 import './App.css'
-import type { BaseTransaction } from '@safe-global/safe-apps-sdk'
-import { Operation } from '@safe-global/safe-apps-sdk'
-import { ethers, ZeroAddress } from 'ethers'
-import Button from '@mui/material/Button'
-import {
-  Alert,
-  Paper,
-  Select,
-  Table,
-  TableBody,
-  TableCell,
-  TableContainer,
-  TableHead,
-  TableRow,
-  TextField,
-} from '@mui/material'
-import {
-  ALLOW_POLICY_ADDRESS,
-  CONTRACT_INTERFACE,
-  COSIGNER_POLICY_ADDRESS,
-  GUARD_STORAGE_SLOT,
-  MILLISECONDS_IN_SECOND,
-  MULTISEND_CALL_ONLY,
-  MULTISEND_POLICY_ADDRESS,
-  POLICY_ADDRESS_NAME,
-  ZERO_SELECTOR,
-} from './utils/constants'
-import type { FormData, AccessInfo, PendingInfo } from './utils/types'
-import {
-  isValidAddress,
-  validateSelector,
-  isValidOperation,
-} from './utils/validation'
-import { useSafeConnection } from './hooks/useSafeConnection'
-import {
-  SafeResearchBanner,
-  SafeResearchFooter,
-} from './components/SafeResearch'
-import {
-  call,
-  decodeData,
-  decodeSelector,
-  encodeData,
-  getAddressName,
-  getCosignerAddress,
-} from './utils/helper'
+
+type BarcodeResult = { rawValue: string }
+type BarcodeDetectorInstance = {
+  detect: (video: HTMLVideoElement) => Promise<BarcodeResult[]>
+}
+type BarcodeDetectorConstructor = new (options: {
+  formats: string[]
+}) => BarcodeDetectorInstance
+
+type TransferDraft = {
+  recipient: string
+  amount: string
+  value: bigint
+}
+
+const NATIVE_CURRENCIES: Record<number, string> = {
+  1: 'ETH',
+  10: 'ETH',
+  56: 'BNB',
+  100: 'xDAI',
+  137: 'POL',
+  8453: 'ETH',
+  42161: 'ETH',
+  11155111: 'ETH',
+  84532: 'ETH',
+}
+
+function parseQrRecipient(value: string, chainId?: number): string {
+  const payload = value.trim()
+  let address = payload
+
+  if (/^ethereum:/i.test(payload)) {
+    const match = payload.match(
+      /^ethereum:(0x[a-fA-F0-9]{40})(?:@(\d+))?(?:\?.*)?$/i
+    )
+    if (!match) {
+      throw new Error('QR นี้ไม่ใช่ที่อยู่ Ethereum ที่รองรับ')
+    }
+    if (match[2] && chainId && Number(match[2]) !== chainId) {
+      throw new Error('QR นี้ระบุเครือข่ายไม่ตรงกับ Safe ที่เชื่อมต่อ')
+    }
+    address = match[1]
+  }
+
+  if (!ethers.isAddress(address)) {
+    throw new Error('ไม่พบที่อยู่กระเป๋าที่ถูกต้องใน QR')
+  }
+
+  return ethers.getAddress(address)
+}
 
 function App() {
-  const [loading, setLoading] = useState(false)
-  const [errorMessage, setErrorMessage] = useState<string | null>(null)
-  const [txGuard, setTxGuard] = useState<string | null>(null)
-  const [policyEngineInSafe, setPolicyEngineInSafe] = useState<boolean>(false)
-  const [removalTimestamp, setRemovalTimestamp] = useState<bigint>(0n)
-  const [currentPendingConfigurations, setCurrentPendingConfigurations] =
-    useState<PendingInfo[]>([])
-  const [allowedAccessesInfo, setAllowedAccessesInfo] = useState<AccessInfo[]>(
-    []
-  )
+  const { safe, sdk, connected } = useSafeAppsSDK()
+  const [recipient, setRecipient] = useState('')
+  const [amount, setAmount] = useState('')
+  const [scannerOpen, setScannerOpen] = useState(false)
+  const [scannerError, setScannerError] = useState('')
+  const [errorMessage, setErrorMessage] = useState('')
+  const [successMessage, setSuccessMessage] = useState('')
+  const [draft, setDraft] = useState<TransferDraft | null>(null)
+  const [sending, setSending] = useState(false)
+  const videoRef = useRef<HTMLVideoElement>(null)
+  const chainId = safe?.chainId ? Number(safe.chainId) : undefined
+  const currency = chainId
+    ? (NATIVE_CURRENCIES[chainId] ?? 'เหรียญหลัก')
+    : 'เหรียญหลัก'
 
-  // Use the custom hook for Safe connection management
-  const {
-    safe,
-    sdk,
-    policyEngineAddress,
-    isConnected,
-    error: connectionError,
-  } = useSafeConnection()
-
-  // Handle connection errors from the custom hook
-  useEffect(() => {
-    if (connectionError) {
-      setErrorMessage(connectionError)
-    } else {
-      setErrorMessage(null)
-    }
-  }, [connectionError])
-
-  // Fetch the transaction guard info
-  const fetchTxGuardInfo = useCallback(async () => {
-    setLoading(true)
-    setErrorMessage(null)
-    try {
-      // Get the Tx Guard
-      const result = ethers.getAddress(
-        '0x' +
-          (
-            await call(sdk, safe.safeAddress, 'getStorageAt', [
-              GUARD_STORAGE_SLOT,
-              1,
-            ])
-          ).slice(26)
-      )
-      setTxGuard(result)
-    } catch (error) {
-      setErrorMessage('Failed to fetch transaction guard with error: ' + error)
-    } finally {
-      setLoading(false)
-    }
-  }, [safe.safeAddress, sdk])
-
-  // Fetch the guard removal info
-  const fetchGuardRemovalInfo = useCallback(async () => {
-    setLoading(true)
-    setErrorMessage(null)
-    try {
-      if (!policyEngineAddress) {
-        setErrorMessage('Policy Engine address not available')
-        setLoading(false)
-        return
-      }
-      // Fetch all the configurations
-      const configurationRoots = await call(
-        sdk,
-        policyEngineAddress,
-        'getConfigurationRoots',
-        [ethers.getAddress(safe.safeAddress)]
-      )
-
-      // Fetch the configurations of each configuration
-      // Check if we have one with target is safe itself, selector is `setGuard`, operation is CALL and policy is `AllowPolicy`
-      let removalRoot = null
-      for (const root of configurationRoots) {
-        const config: AccessInfo[] = await call(
-          sdk,
-          policyEngineAddress,
-          'getConfigurations',
-          [root]
-        )
-        if (
-          ethers.getAddress(String(config[0].target)) ===
-            ethers.getAddress(safe.safeAddress) &&
-          config[0].selector ===
-            CONTRACT_INTERFACE.getFunction('setGuard')?.selector &&
-          config[0].operation === BigInt(Operation.CALL) &&
-          ethers.getAddress(String(config[0].policy)) ===
-            ethers.getAddress(ALLOW_POLICY_ADDRESS)
-        ) {
-          removalRoot = root
-          break
-        }
-      }
-
-      // If yes, we set the removal timestamp of the guard based on that.
-      if (removalRoot != null) {
-        const getRootTimestamp = await call(
-          sdk,
-          policyEngineAddress,
-          'rootConfigured',
-          [ethers.getAddress(safe.safeAddress), removalRoot]
-        )
-        if (getRootTimestamp && getRootTimestamp > 0n) {
-          setRemovalTimestamp(BigInt(getRootTimestamp) * MILLISECONDS_IN_SECOND)
-        }
-      } else {
-        const [, policy] = await call(
-          sdk,
-          policyEngineAddress,
-          'getPolicy',
-          [
-            safe.safeAddress,
-            safe.safeAddress,
-            CONTRACT_INTERFACE.getFunction('setGuard')?.selector,
-            Operation.CALL,
-          ],
-          true
-        )
-        if (ethers.getAddress(policy) === ALLOW_POLICY_ADDRESS) {
-          setRemovalTimestamp(1n)
-        }
-      }
-    } catch (error) {
-      setErrorMessage('Failed to fetch guard removal info with error: ' + error)
-    } finally {
-      setLoading(false)
-    }
-  }, [policyEngineAddress, safe.safeAddress, sdk])
-
-  // Fetch the current pending configurations
-  const fetchCurrentPendingConfigurations = useCallback(async () => {
-    setLoading(true)
-    setErrorMessage(null)
-    try {
-      if (!policyEngineAddress) {
-        setErrorMessage('Policy Engine address not available')
-        setLoading(false)
-        return
-      }
-      // Fetch all the configuration roots
-      const configurationRoots = await call(
-        sdk,
-        policyEngineAddress,
-        'getConfigurationRoots',
-        [ethers.getAddress(safe.safeAddress)]
-      )
-
-      // Fetch the configurations of each configuration root
-      const pendingConfigurations: PendingInfo[] = await Promise.all(
-        configurationRoots.map(async (root: string) => {
-          const config = (
-            await call(sdk, policyEngineAddress, 'getConfigurations', [root])
-          )[0]
-          const timestamp = await call(
-            sdk,
-            policyEngineAddress,
-            'rootConfigured',
-            [ethers.getAddress(safe.safeAddress), root]
-          )
-          return {
-            target: config.target,
-            selector: config.selector,
-            operation: BigInt(config.operation),
-            policy: config.policy,
-            data: config.data,
-            activeFrom: timestamp * MILLISECONDS_IN_SECOND,
-          }
-        })
-      )
-      setCurrentPendingConfigurations(pendingConfigurations)
-    } catch (error) {
-      setErrorMessage(
-        'Failed to fetch current pending configurations with error: ' + error
-      )
-    } finally {
-      setLoading(false)
-    }
-  }, [policyEngineAddress, safe.safeAddress, sdk])
-
-  // Fetch the current allowed accesses
-  const fetchCurrentAllowedAccesses = useCallback(async () => {
-    setLoading(true)
-    setErrorMessage(null)
-    try {
-      if (!policyEngineAddress) {
-        setErrorMessage('Policy Engine address not available')
-        setLoading(false)
-        return
-      }
-      // Fetch allowed accesses
-      const accesses: bigint[] = await call(
-        sdk,
-        policyEngineAddress,
-        'getAccesses',
-        [ethers.getAddress(safe.safeAddress)]
-      )
-      // Fetch access info using getAccessInfo
-      const accessInfos = await Promise.all(
-        accesses.map(async (access: bigint) => {
-          const [target, selector, operation, data] = await call(
-            sdk,
-            policyEngineAddress,
-            'getAccessInfo',
-            [ethers.getAddress(safe.safeAddress), access],
-            true
-          )
-          return { access, target, selector, operation, data }
-        })
-      )
-      // Fetch the policy from getPolicy with the info from previous round.
-      const allowedAccesses: AccessInfo[] = await Promise.all(
-        accessInfos.map(async ({ target, selector, operation, data }) => {
-          // For getPolicy, we need to construct proper calldata that includes the selector
-          const [, policy] = await call(
-            sdk,
-            policyEngineAddress,
-            'getPolicy',
-            [
-              ethers.getAddress(safe.safeAddress),
-              ethers.getAddress(target),
-              selector,
-              operation,
-            ],
-            true
-          )
-          return {
-            target,
-            selector,
-            operation,
-            policy,
-            data,
-          }
-        })
-      )
-      setAllowedAccessesInfo(allowedAccesses)
-    } catch (error) {
-      setErrorMessage(
-        'Failed to fetch current allowed accesses with error: ' + error
-      )
-    } finally {
-      setLoading(false)
-    }
-  }, [policyEngineAddress, safe.safeAddress, sdk])
-
-  // Fetch all necessary data when connected and policyEngineAddress is available
-  useEffect(() => {
-    if (isConnected && policyEngineAddress && safe?.safeAddress) {
-      fetchTxGuardInfo()
-      fetchGuardRemovalInfo()
-      fetchCurrentAllowedAccesses()
-      fetchCurrentPendingConfigurations()
-    } else {
-      setLoading(false)
-    }
-  }, [
-    isConnected,
-    policyEngineAddress,
-    safe?.safeAddress,
-    fetchTxGuardInfo,
-    fetchGuardRemovalInfo,
-    fetchCurrentAllowedAccesses,
-    fetchCurrentPendingConfigurations,
-  ])
-
-  // Effect to determine if Policy Engine is in Safe
-  useEffect(() => {
-    if (txGuard && policyEngineAddress) {
-      setPolicyEngineInSafe(txGuard === policyEngineAddress)
-    } else {
-      setPolicyEngineInSafe(false)
-    }
-  }, [txGuard, policyEngineAddress])
-
-  // Activate or deactivate the Policy Engine
-  const activatePolicyEngine = useCallback(
-    async (activate: boolean) => {
-      setLoading(true)
-      setErrorMessage(null)
-      if (!policyEngineAddress) {
-        setErrorMessage('Policy Engine address not available')
-        setLoading(false)
-        return
-      }
-      const guardAddress = activate ? policyEngineAddress : ethers.ZeroAddress
-      const setupConfigurations: FormData[] = [
-        {
-          // MultiSend
-          target: ethers.getAddress(MULTISEND_CALL_ONLY),
-          selector: CONTRACT_INTERFACE.getFunction('multiSend')?.selector || '',
-          operation: BigInt(Operation.DELEGATE),
-          policy: MULTISEND_POLICY_ADDRESS,
-          data: '0x',
-        },
-        {
-          // Fallback for CALL
-          target: ethers.ZeroAddress,
-          selector: ZERO_SELECTOR,
-          operation: BigInt(Operation.CALL),
-          policy: COSIGNER_POLICY_ADDRESS,
-          data: ethers.AbiCoder.defaultAbiCoder().encode(
-            ['address'],
-            [getCosignerAddress()]
-          ),
-        },
-        {
-          // Removing `setGuard` from Allowed configuration if already set
-          target: safe.safeAddress,
-          selector: CONTRACT_INTERFACE.getFunction('setGuard')?.selector || '',
-          operation: BigInt(Operation.CALL),
-          policy: ZeroAddress,
-          data: '0x',
-        },
-      ]
-      const immediateConfiguration = {
-        to: policyEngineAddress,
-        value: '0',
-        data: CONTRACT_INTERFACE.encodeFunctionData('configureImmediately', [
-          setupConfigurations,
-        ]),
-      }
+  const acceptQr = useCallback(
+    (value: string) => {
       try {
-        const txs: BaseTransaction[] = [
-          ...(activate ? [immediateConfiguration] : []),
-          {
-            to: safe.safeAddress,
-            value: '0',
-            data: CONTRACT_INTERFACE.encodeFunctionData('setGuard', [
-              guardAddress,
-            ]),
-          },
-        ]
-        await sdk.txs.send({
-          txs,
-        })
+        setRecipient(parseQrRecipient(value, chainId))
+        setScannerOpen(false)
+        setScannerError('')
+        setErrorMessage('')
       } catch (error) {
-        setErrorMessage('Failed to submit transaction: ' + error)
-      } finally {
-        setLoading(false)
+        setScannerError(
+          error instanceof Error ? error.message : 'อ่าน QR ไม่สำเร็จ'
+        )
       }
     },
-    [policyEngineAddress, safe.safeAddress, sdk.txs]
+    [chainId]
   )
 
-  // Schedule Policy Engine removal
-  const schedulePolicyEngineRemoval = useCallback(async () => {
-    setLoading(true)
-    setErrorMessage(null)
-    if (!policyEngineAddress) {
-      setErrorMessage('Policy Engine address not available')
-      setLoading(false)
-      return
-    }
-    const configurations: FormData[] = [
-      {
-        // Adding `setGuard` in Allowed configuration
-        target: safe.safeAddress,
-        selector: CONTRACT_INTERFACE.getFunction('setGuard')?.selector || '',
-        operation: BigInt(Operation.CALL),
-        policy: ALLOW_POLICY_ADDRESS,
-        data: '0x',
-      },
-    ]
+  useEffect(() => {
+    if (!scannerOpen) return
 
+    let active = true
+    let animationFrame = 0
+    let stream: MediaStream | undefined
+    const Detector = (
+      window as Window & { BarcodeDetector?: BarcodeDetectorConstructor }
+    ).BarcodeDetector
+
+    const stopScanner = () => {
+      active = false
+      window.cancelAnimationFrame(animationFrame)
+      stream?.getTracks().forEach(track => track.stop())
+    }
+
+    const scan = async (detector: BarcodeDetectorInstance) => {
+      if (!active || !videoRef.current) return
+      try {
+        const [result] = await detector.detect(videoRef.current)
+        if (result?.rawValue) {
+          acceptQr(result.rawValue)
+          return
+        }
+      } catch {
+        if (active) setScannerError('อ่านภาพจากกล้องไม่สำเร็จ ลองอีกครั้ง')
+      }
+      if (active)
+        animationFrame = window.requestAnimationFrame(() => scan(detector))
+    }
+
+    const startScanner = async () => {
+      if (!Detector) {
+        setScannerError(
+          'เบราว์เซอร์นี้ยังไม่รองรับการสแกน QR ด้วยกล้อง กรุณากรอกที่อยู่กระเป๋าด้วยตนเอง'
+        )
+        return
+      }
+
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: 'environment' } },
+          audio: false,
+        })
+        if (!active || !videoRef.current) {
+          stream.getTracks().forEach(track => track.stop())
+          return
+        }
+        videoRef.current.srcObject = stream
+        await videoRef.current.play()
+        scan(new Detector({ formats: ['qr_code'] }))
+      } catch {
+        if (active) {
+          setScannerError(
+            'เปิดกล้องไม่ได้ กรุณาอนุญาตการใช้กล้องหรือกรอกที่อยู่กระเป๋าด้วยตนเอง'
+          )
+        }
+      }
+    }
+
+    void startScanner()
+    return stopScanner
+  }, [acceptQr, scannerOpen])
+
+  const createDraft = () => {
+    setErrorMessage('')
+    setSuccessMessage('')
     try {
-      const txs: BaseTransaction[] = [
-        {
-          to: policyEngineAddress,
-          value: '0',
-          data: CONTRACT_INTERFACE.encodeFunctionData('requestConfiguration', [
-            ethers.keccak256(
-              ethers.AbiCoder.defaultAbiCoder().encode(
-                [
-                  'tuple(address target, bytes4 selector, uint8 operation, address policy, bytes data)[]',
-                ],
-                [configurations]
-              )
-            ),
-          ]),
-        },
-        {
-          to: policyEngineAddress,
-          value: '0',
-          data: CONTRACT_INTERFACE.encodeFunctionData(
-            'complementRequestConfiguration',
-            [configurations]
-          ),
-        },
-      ]
-      await sdk.txs.send({
-        txs,
+      if (!connected || !safe?.safeAddress) {
+        throw new Error('กรุณาเปิดแอปนี้จาก Safe ที่เชื่อมต่ออยู่')
+      }
+      if (!ethers.isAddress(recipient.trim())) {
+        throw new Error('กรุณากรอกที่อยู่กระเป๋าผู้รับให้ถูกต้อง')
+      }
+      if (!amount.trim()) {
+        throw new Error('กรุณากรอกจำนวนเงิน')
+      }
+
+      const value = ethers.parseEther(amount.trim())
+      if (value <= 0n) throw new Error('จำนวนเงินต้องมากกว่า 0')
+
+      setDraft({
+        recipient: ethers.getAddress(recipient.trim()),
+        amount: ethers.formatEther(value),
+        value,
       })
-      await fetchGuardRemovalInfo()
     } catch (error) {
-      setErrorMessage('Failed to schedule policy engine removal: ' + error)
-    } finally {
-      setLoading(false)
+      setErrorMessage(
+        error instanceof Error ? error.message : 'ตรวจสอบข้อมูลการจ่ายไม่สำเร็จ'
+      )
     }
-  }, [fetchGuardRemovalInfo, policyEngineAddress, safe.safeAddress, sdk.txs])
+  }
 
-  // Schedule allowed transactions
-  const setAllowedTx = useCallback(
-    async (formData: FormData) => {
-      setLoading(true)
-      setErrorMessage(null)
-
-      if (!policyEngineAddress) {
-        setErrorMessage('Policy Engine address not available')
-        setLoading(false)
-        return
-      }
-
-      // If target is empty, set it to ZeroAddress (For fallback)
-      formData.target = formData.target ? formData.target : ZeroAddress
-
-      // Validate 'target' address
-      if (!isValidAddress(formData.target)) {
-        setErrorMessage('Invalid "Target" address format')
-        setLoading(false)
-        return
-      }
-
-      // Validate selector
-      const selectorValidation = validateSelector(formData.selector)
-      if (!selectorValidation.isValid) {
-        setErrorMessage(selectorValidation.error!)
-        setLoading(false)
-        return
-      }
-
-      // Validate operation
-      if (!isValidOperation(formData.operation)) {
-        setErrorMessage('Operation must be Call (0) or DelegateCall (1)')
-        setLoading(false)
-        return
-      }
-
-      // Validate policy address
-      if (!isValidAddress(formData.policy)) {
-        setErrorMessage('Invalid "Policy" address format')
-        setLoading(false)
-        return
-      }
-
-      const data = encodeData(formData.policy, formData.data)
-
-      // Set default selector if empty (For fallback)
-      const selector = formData.selector || ZERO_SELECTOR
-
-      const configurations: FormData[] = [
-        {
-          target: ethers.getAddress(String(formData.target)),
-          selector,
-          operation: formData.operation,
-          policy: formData.policy,
-          data,
-        },
-      ]
-
-      try {
-        const txs: BaseTransaction[] = policyEngineInSafe
-          ? [
-              {
-                to: policyEngineAddress,
-                value: '0',
-                data: CONTRACT_INTERFACE.encodeFunctionData(
-                  'requestConfiguration',
-                  [
-                    ethers.keccak256(
-                      ethers.AbiCoder.defaultAbiCoder().encode(
-                        [
-                          'tuple(address target, bytes4 selector, uint8 operation, address policy, bytes data)[]',
-                        ],
-                        [configurations]
-                      )
-                    ),
-                  ]
-                ),
-              },
-              {
-                to: policyEngineAddress,
-                value: '0',
-                data: CONTRACT_INTERFACE.encodeFunctionData(
-                  'complementRequestConfiguration',
-                  [configurations]
-                ),
-              },
-            ]
-          : [
-              {
-                to: policyEngineAddress,
-                value: '0',
-                data: CONTRACT_INTERFACE.encodeFunctionData(
-                  'configureImmediately',
-                  [configurations]
-                ),
-              },
-            ]
-        await sdk.txs.send({ txs })
-      } catch (error) {
-        setErrorMessage('Failed to set Tx allowance: ' + error)
-      } finally {
-        setLoading(false)
-      }
-    },
-    [policyEngineAddress, policyEngineInSafe, sdk.txs]
-  )
-
-  // Apply configuration
-  const applyConfiguration = useCallback(
-    async (formData: FormData) => {
-      setLoading(true)
-      setErrorMessage(null)
-
-      if (!policyEngineAddress) {
-        setErrorMessage('Policy Engine address not available')
-        setLoading(false)
-        return
-      }
-
-      // Validate 'target' address
-      if (!isValidAddress(formData.target)) {
-        setErrorMessage('Invalid "Target" address format')
-        setLoading(false)
-        return
-      }
-
-      // Validate selector
-      const selectorValidation = validateSelector(formData.selector)
-      if (!selectorValidation.isValid) {
-        setErrorMessage(selectorValidation.error!)
-        setLoading(false)
-        return
-      }
-
-      // Validate operation
-      if (!isValidOperation(formData.operation)) {
-        setErrorMessage('Operation must be Call (0) or DelegateCall (1)')
-        setLoading(false)
-        return
-      }
-
-      // Validate policy address
-      if (!isValidAddress(formData.policy)) {
-        setErrorMessage('Invalid "Policy" address format')
-        setLoading(false)
-        return
-      }
-
-      const configurations: FormData[] = [
-        {
-          target: ethers.getAddress(String(formData.target)),
-          selector: formData.selector,
-          operation: formData.operation,
-          policy: formData.policy,
-          data: formData.data,
-        },
-      ]
-
-      try {
-        const txs: BaseTransaction[] = [
+  const sendPayment = async () => {
+    if (!draft) return
+    setSending(true)
+    setErrorMessage('')
+    setSuccessMessage('')
+    try {
+      await sdk.txs.send({
+        txs: [
           {
-            to: policyEngineAddress,
-            value: '0',
-            data: CONTRACT_INTERFACE.encodeFunctionData('applyConfiguration', [
-              configurations,
-            ]),
+            to: draft.recipient,
+            value: draft.value.toString(),
+            data: '0x',
           },
-        ]
-        await sdk.txs.send({ txs })
-      } catch (error) {
-        setErrorMessage('Failed to set Tx allowance: ' + error)
-      } finally {
-        setLoading(false)
-      }
-    },
-    [policyEngineAddress, sdk.txs]
-  )
+        ],
+      })
+      setSuccessMessage('ส่งคำขอไปยัง Safe แล้ว กรุณายืนยันธุรกรรมใน Safe')
+      setDraft(null)
+    } catch (error) {
+      setErrorMessage(
+        error instanceof Error ? error.message : 'ส่งคำขอชำระเงินไม่สำเร็จ'
+      )
+    } finally {
+      setSending(false)
+    }
+  }
 
   return (
-    <>
-      {/* Disclaimer */}
-      <SafeResearchBanner />
-      {/* Logo */}
-      <div>
-        <a
-          href="https://github.com/safe-research/policy-engine"
-          target="_blank"
-        >
-          <img
-            src={'./policy-engine.svg'}
-            className="logo"
-            alt="Policy Engine logo"
-          />
+    <main className="wallet-shell">
+      <header className="topbar">
+        <a className="brand" href="#" aria-label="≠ หน้าหลัก">
+          <span className="brand-mark">≠</span>
+          <span>ไม่เหมือนใคร</span>
         </a>
-      </div>
-      <h1>Policy Engine</h1>
-      <div className="card">
-        {loading ? (
-          <p>Loading...</p>
-        ) : !isConnected ? (
-          <div className="error">Not connected to any Safe</div>
-        ) : !policyEngineAddress ? (
-          <div className="error">Policy Engine not available in this chain</div>
-        ) : (
-          <>
-            {/* Enable or disable Guard */}
-            <div>
-              {policyEngineInSafe ? (
-                removalTimestamp == 0n ? (
-                  <div className="card">
-                    <Alert severity="success" style={{ margin: '1em' }}>
-                      Policy Engine is Activated!
-                    </Alert>
-                    <Button
-                      variant="contained"
-                      onClick={() => schedulePolicyEngineRemoval()}
-                      disabled={loading}
-                    >
-                      {loading
-                        ? 'Submitting transaction...'
-                        : 'Schedule Policy Engine Removal'}
-                    </Button>
-                  </div>
-                ) : (
-                  <div className="card">
-                    {removalTimestamp === 1n ? (
-                      <Button
-                        variant="contained"
-                        color="error"
-                        onClick={() => activatePolicyEngine(false)}
-                        disabled={loading}
-                      >
-                        {loading
-                          ? 'Submitting transaction...'
-                          : 'Deactivate Policy Engine'}
-                      </Button>
-                    ) : (
-                      <>
-                        <Alert severity="info" style={{ margin: '1em' }}>
-                          {removalTimestamp > BigInt(Date.now())
-                            ? `Policy Engine Removal Scheduled for ${new Date(Number(removalTimestamp)).toLocaleString()}`
-                            : 'Policy Engine Removal Can be Executed Now after AllowPolicy for setGuard is Applied'}
-                        </Alert>
-                        <Button
-                          variant="contained"
-                          color="error"
-                          style={{
-                            color: 'grey',
-                            border: '1px solid',
-                            borderColor: 'grey',
-                          }}
-                          disabled
-                        >
-                          Deactivate Policy Engine
-                        </Button>
-                      </>
-                    )}
-                  </div>
-                )
-              ) : (
-                <div className="card">
-                  <Button
-                    variant="contained"
-                    color="success"
-                    onClick={() => activatePolicyEngine(true)}
-                    disabled={loading}
-                  >
-                    {loading
-                      ? 'Submitting transaction...'
-                      : 'Activate Policy Engine'}
-                  </Button>
-                </div>
-              )}
-            </div>
-            <br />
-            {/* Set Allowed Tx */}
-            <div>
-              <h2>Set Allowed Transaction</h2>
-              <form
-                onSubmit={(e: React.FormEvent<HTMLFormElement>) => {
-                  e.preventDefault()
-                  const formData: FormData = {
-                    target: (
-                      e.currentTarget.elements.namedItem(
-                        'target'
-                      ) as HTMLInputElement
-                    ).value,
-                    selector: (
-                      e.currentTarget.elements.namedItem(
-                        'selector'
-                      ) as HTMLInputElement
-                    ).value,
-                    // Operation should have select box with two options: Call (0) and DelegateCall (1) with default value as Call (0)
-                    operation: BigInt(
-                      (
-                        e.currentTarget.elements.namedItem(
-                          'operation'
-                        ) as HTMLInputElement
-                      ).value
-                    ),
-                    // Policy should be a select from one of the policy addresses
-                    policy: (
-                      e.currentTarget.elements.namedItem(
-                        'policy'
-                      ) as HTMLInputElement
-                    ).value,
-                    data: (
-                      e.currentTarget.elements.namedItem(
-                        'data'
-                      ) as HTMLInputElement
-                    ).value,
-                  }
-                  setAllowedTx(formData)
-                }}
-              >
-                <div
-                  style={{
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: '10px',
-                  }}
-                >
-                  <TextField
-                    slotProps={{
-                      inputLabel: { style: { color: '#fff' } },
-                      input: { style: { color: '#fff' } },
-                    }}
-                    sx={{
-                      '& .MuiOutlinedInput-root': {
-                        '& fieldset': {
-                          borderColor: '#fff',
-                        },
-                        '&:hover .MuiOutlinedInput-notchedOutline': {
-                          borderColor: '#fff',
-                          borderWidth: '0.15rem',
-                        },
-                      },
-                    }}
-                    variant="outlined"
-                    type="text"
-                    id="target"
-                    name="target"
-                    label="Target Address"
-                  />
-                  <TextField
-                    slotProps={{
-                      inputLabel: { style: { color: '#fff' } },
-                      input: { style: { color: '#fff' } },
-                    }}
-                    sx={{
-                      '& .MuiOutlinedInput-root': {
-                        '& fieldset': {
-                          borderColor: '#fff',
-                        },
-                        '&:hover .MuiOutlinedInput-notchedOutline': {
-                          borderColor: '#fff',
-                          borderWidth: '0.15rem',
-                        },
-                      },
-                    }}
-                    variant="outlined"
-                    type="text"
-                    id="selector"
-                    name="selector"
-                    label="Function Selector (4 bytes)"
-                  />
-                  <Select
-                    slotProps={{
-                      input: { style: { color: '#fff' } },
-                    }}
-                    sx={{
-                      '& .MuiOutlinedInput-notchedOutline': {
-                        borderColor: '#fff',
-                      },
-                      '&:hover .MuiOutlinedInput-notchedOutline': {
-                        borderColor: '#fff',
-                        borderWidth: '0.15rem',
-                      },
-                    }}
-                    native
-                    id="operation"
-                    name="operation"
-                    defaultValue={0}
-                    label="Operation"
-                    required
-                  >
-                    <option value={0}>Call</option>
-                    <option value={1}>DelegateCall</option>
-                  </Select>
-                  <TextField
-                    slotProps={{
-                      inputLabel: { style: { color: '#fff' } },
-                      input: { style: { color: '#fff' } },
-                    }}
-                    sx={{
-                      '& .MuiOutlinedInput-root': {
-                        '& fieldset': {
-                          borderColor: '#fff',
-                        },
-                        '&:hover .MuiOutlinedInput-notchedOutline': {
-                          borderColor: '#fff',
-                          borderWidth: '0.15rem',
-                        },
-                      },
-                    }}
-                    variant="outlined"
-                    type="text"
-                    id="data"
-                    name="data"
-                    label="Data"
-                  />
-                  <Select
-                    slotProps={{
-                      input: { style: { color: '#fff' } },
-                    }}
-                    sx={{
-                      '& .MuiOutlinedInput-notchedOutline': {
-                        borderColor: '#fff',
-                      },
-                      '&:hover .MuiOutlinedInput-notchedOutline': {
-                        borderColor: '#fff',
-                        borderWidth: '0.15rem',
-                      },
-                    }}
-                    native
-                    id="policy"
-                    name="policy"
-                    defaultValue={0}
-                    label="Policy"
-                    required
-                  >
-                    {POLICY_ADDRESS_NAME.map(policy => (
-                      <option key={policy.address} value={policy.address}>
-                        {policy.name}
-                      </option>
-                    ))}
-                  </Select>
-                  <Button
-                    variant="contained"
-                    color="primary"
-                    type="submit"
-                    disabled={loading}
-                  >
-                    {loading ? 'Submitting...' : 'Set Allowed Tx'}
-                  </Button>
-                </div>
-              </form>
-            </div>
-            <br />
-            {/* Current Allowed Transactions */}
-            <div>
-              {allowedAccessesInfo.length > 0 ? (
-                <>
-                  <h3>Showing current allowed transactions</h3>
-                  <TableContainer component={Paper}>
-                    <Table
-                      sx={{ minWidth: 650 }}
-                      aria-label="allowed txs table"
-                    >
-                      <TableHead>
-                        <TableRow>
-                          <TableCell>Target Address</TableCell>
-                          <TableCell>Function Selector</TableCell>
-                          <TableCell>Operation</TableCell>
-                          <TableCell>Policy</TableCell>
-                          <TableCell>Data</TableCell>
-                          <TableCell>Active</TableCell>
-                          <TableCell></TableCell>
-                        </TableRow>
-                      </TableHead>
-                      <TableBody>
-                        {allowedAccessesInfo.map(accesses => (
-                          <TableRow
-                            key={accesses.target + accesses.selector}
-                            sx={{
-                              '&:last-child td, &:last-child th': { border: 0 },
-                            }}
-                          >
-                            <TableCell component="th" scope="row">
-                              {getAddressName(
-                                accesses.target,
-                                safe.safeAddress
-                              ) !== null
-                                ? getAddressName(
-                                    accesses.target,
-                                    safe.safeAddress
-                                  )
-                                : String(accesses.target)}
-                            </TableCell>
-                            <TableCell>
-                              {decodeSelector(accesses.selector)}
-                            </TableCell>
-                            <TableCell>
-                              {accesses.operation === 0n
-                                ? 'Call'
-                                : 'DelegateCall'}
-                            </TableCell>
-                            <TableCell>
-                              {getAddressName(accesses.policy) !== null
-                                ? getAddressName(accesses.policy)
-                                : String(accesses.policy)}
-                            </TableCell>
-                            <TableCell>
-                              {decodeData(accesses.policy, accesses.data)}
-                            </TableCell>
-                            <TableCell>{'Yes'}</TableCell>
-                            <TableCell align="right">
-                              <Button
-                                variant="contained"
-                                color="error"
-                                onClick={() => {
-                                  setAllowedTx({
-                                    target: accesses.target,
-                                    selector: accesses.selector,
-                                    operation: accesses.operation,
-                                    policy: ZeroAddress,
-                                    data: '0x',
-                                  })
-                                }}
-                              >
-                                Remove
-                              </Button>
-                            </TableCell>
-                          </TableRow>
-                        ))}
-                      </TableBody>
-                    </Table>
-                  </TableContainer>
-                  <p>
-                    Allowed Transactions count: {allowedAccessesInfo.length}
-                  </p>
-                </>
-              ) : (
-                <>
-                  <h3>Showing current allowed transactions</h3>
-                  <TableContainer component={Paper}>
-                    <Table
-                      sx={{ minWidth: 650 }}
-                      aria-label="allowed txs table"
-                    >
-                      <TableHead>
-                        <TableRow>
-                          <TableCell align="center">
-                            No Allowed Transactions Found
-                          </TableCell>
-                        </TableRow>
-                      </TableHead>
-                    </Table>
-                  </TableContainer>
-                </>
-              )}
-            </div>
-            <br />
-            {/* Current Pending Transactions */}
-            <div>
-              {currentPendingConfigurations.length > 0 ? (
-                <>
-                  <h3>Showing current pending transactions</h3>
-                  <TableContainer component={Paper}>
-                    <Table
-                      sx={{ minWidth: 650 }}
-                      aria-label="allowed txs table"
-                    >
-                      <TableHead>
-                        <TableRow>
-                          <TableCell>Target Address</TableCell>
-                          <TableCell>Function Selector</TableCell>
-                          <TableCell>Operation</TableCell>
-                          <TableCell>Policy</TableCell>
-                          <TableCell>Data</TableCell>
-                          <TableCell>Activate By</TableCell>
-                          <TableCell></TableCell>
-                        </TableRow>
-                      </TableHead>
-                      <TableBody>
-                        {currentPendingConfigurations.map(configuration => (
-                          <TableRow
-                            key={configuration.target + configuration.selector}
-                            sx={{
-                              '&:last-child td, &:last-child th': { border: 0 },
-                            }}
-                          >
-                            <TableCell component="th" scope="row">
-                              {getAddressName(
-                                configuration.target,
-                                safe.safeAddress
-                              ) !== null
-                                ? getAddressName(
-                                    configuration.target,
-                                    safe.safeAddress
-                                  )
-                                : String(configuration.target)}
-                            </TableCell>
-                            <TableCell>
-                              {decodeSelector(configuration.selector)}
-                            </TableCell>
-                            <TableCell>
-                              {configuration.operation === 0n
-                                ? 'Call'
-                                : 'DelegateCall'}
-                            </TableCell>
-                            <TableCell>
-                              {getAddressName(configuration.policy) !== null
-                                ? getAddressName(configuration.policy)
-                                : String(configuration.policy)}
-                            </TableCell>
-                            <TableCell>
-                              {decodeData(
-                                configuration.policy,
-                                configuration.data
-                              )}
-                            </TableCell>
-                            <TableCell>
-                              {configuration.activeFrom < BigInt(Date.now())
-                                ? 'Now'
-                                : 'Will be active at ' +
-                                  new Date(
-                                    Number(configuration.activeFrom)
-                                  ).toLocaleString()}
-                            </TableCell>
-                            <TableCell align="right">
-                              <Button
-                                variant="contained"
-                                color="primary"
-                                onClick={() => {
-                                  applyConfiguration({
-                                    target: configuration.target,
-                                    selector: configuration.selector,
-                                    operation: configuration.operation,
-                                    policy: configuration.policy,
-                                    data: configuration.data,
-                                  })
-                                }}
-                                disabled={
-                                  loading ||
-                                  configuration.activeFrom > BigInt(Date.now())
-                                }
-                              >
-                                Apply
-                              </Button>
-                            </TableCell>
-                          </TableRow>
-                        ))}
-                      </TableBody>
-                    </Table>
-                  </TableContainer>
-                  <p>
-                    All Pending Transactions count:{' '}
-                    {currentPendingConfigurations.length}
-                  </p>
-                </>
-              ) : (
-                <>
-                  <h3>Showing current pending transactions</h3>
-                  <TableContainer component={Paper}>
-                    <Table
-                      sx={{ minWidth: 650 }}
-                      aria-label="allowed txs table"
-                    >
-                      <TableHead>
-                        <TableRow>
-                          <TableCell align="center">
-                            No Pending Transactions Found
-                          </TableCell>
-                        </TableRow>
-                      </TableHead>
-                    </Table>
-                  </TableContainer>
-                </>
-              )}
-            </div>
-            <br />
-          </>
+        <div className={`connection ${connected ? 'is-connected' : ''}`}>
+          <span className="connection-dot" />
+          {connected ? currency : 'ยังไม่เชื่อมต่อ'}
+        </div>
+      </header>
+
+      <section className="wallet-card" aria-labelledby="page-title">
+        <div className="eyebrow">กระเป๋าเงินดิจิทัล · {currency}</div>
+        <h1 id="page-title">จ่ายง่าย แค่สแกน</h1>
+        <p className="intro">
+          สแกน QR หรือกรอกที่อยู่ผู้รับ ใส่จำนวนเงิน แล้วส่งคำขอให้ Safe ยืนยัน
+        </p>
+
+        <div className="safe-account">
+          <div className="account-icon" aria-hidden="true">
+            ≠
+          </div>
+          <div className="account-copy">
+            <span>กระเป๋าที่เชื่อมต่อ</span>
+            <strong>
+              {connected && safe?.safeAddress
+                ? `${safe.safeAddress.slice(0, 6)}…${safe.safeAddress.slice(-4)}`
+                : 'เปิดผ่านแอป Safe เพื่อเริ่มใช้งาน'}
+            </strong>
+          </div>
+          <span className={`account-status ${connected ? 'online' : ''}`}>
+            {connected ? 'พร้อมใช้' : 'ออฟไลน์'}
+          </span>
+        </div>
+
+        <div className="form-section">
+          <label htmlFor="recipient">ผู้รับ</label>
+          <div className="recipient-row">
+            <input
+              id="recipient"
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="วางที่อยู่กระเป๋า 0x…"
+              value={recipient}
+              onChange={event => setRecipient(event.target.value)}
+            />
+            <button
+              className="scan-button"
+              type="button"
+              onClick={() => {
+                setScannerError('')
+                setScannerOpen(true)
+              }}
+            >
+              <span aria-hidden="true">▦</span>
+              สแกน QR
+            </button>
+          </div>
+        </div>
+
+        <div className="form-section amount-section">
+          <label htmlFor="amount">จำนวนที่ต้องการส่ง</label>
+          <div className="amount-input">
+            <input
+              id="amount"
+              inputMode="decimal"
+              autoComplete="off"
+              placeholder="0.00"
+              value={amount}
+              onChange={event => setAmount(event.target.value)}
+            />
+            <span>{currency}</span>
+          </div>
+          <p className="field-note">ส่งได้เฉพาะเหรียญหลักของเครือข่ายนี้</p>
+        </div>
+
+        {errorMessage && (
+          <div className="notice error-notice" role="alert">
+            {errorMessage}
+          </div>
         )}
-        {errorMessage ? <p className="error">{errorMessage}</p> : null}
-      </div>
-      <SafeResearchFooter repo="policy-engine" />
-    </>
+        {successMessage && (
+          <div className="notice success-notice" role="status">
+            {successMessage}
+          </div>
+        )}
+
+        <button
+          className="primary-button"
+          type="button"
+          disabled={!connected || sending}
+          onClick={createDraft}
+        >
+          ตรวจสอบรายการ
+          <span aria-hidden="true">→</span>
+        </button>
+
+        <p className="security-note">
+          ทุกธุรกรรมต้องตรวจสอบและยืนยันใน Safe ก่อนส่งจริง
+        </p>
+      </section>
+
+      <footer className="page-footer">
+        <span>≠</span> เรียบง่าย โปร่งใส อยู่ในการควบคุมของคุณ
+      </footer>
+
+      {scannerOpen && (
+        <div className="modal-backdrop" role="presentation">
+          <section
+            className="scanner-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="scanner-title"
+          >
+            <div className="modal-heading">
+              <div>
+                <span className="eyebrow">สแกนเพื่อจ่าย</span>
+                <h2 id="scanner-title">สแกน QR ของผู้รับ</h2>
+              </div>
+              <button
+                className="close-button"
+                type="button"
+                aria-label="ปิดหน้าสแกน"
+                onClick={() => setScannerOpen(false)}
+              >
+                ×
+              </button>
+            </div>
+            <div className="camera-frame">
+              <video ref={videoRef} muted playsInline />
+              <span className="scan-corner top-left" />
+              <span className="scan-corner top-right" />
+              <span className="scan-corner bottom-left" />
+              <span className="scan-corner bottom-right" />
+            </div>
+            <p className="scanner-help">
+              วาง QR ให้อยู่ในกรอบ ระบบจะอ่านที่อยู่ให้อัตโนมัติ
+            </p>
+            {scannerError && (
+              <div className="notice error-notice" role="alert">
+                {scannerError}
+              </div>
+            )}
+            <button
+              className="secondary-button"
+              type="button"
+              onClick={() => setScannerOpen(false)}
+            >
+              กรอกที่อยู่ด้วยตนเอง
+            </button>
+          </section>
+        </div>
+      )}
+
+      {draft && (
+        <div className="modal-backdrop" role="presentation">
+          <section
+            className="review-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="review-title"
+          >
+            <div className="modal-heading">
+              <div>
+                <span className="eyebrow">ตรวจสอบก่อนส่ง</span>
+                <h2 id="review-title">ยืนยันรายการ</h2>
+              </div>
+              <button
+                className="close-button"
+                type="button"
+                aria-label="ปิดหน้าตรวจสอบ"
+                onClick={() => setDraft(null)}
+              >
+                ×
+              </button>
+            </div>
+            <div className="review-amount">
+              <strong>{draft.amount}</strong>
+              <span>{currency}</span>
+            </div>
+            <div className="review-recipient">
+              <span>ส่งไปยัง</span>
+              <code>{draft.recipient}</code>
+            </div>
+            <p className="review-warning">
+              ตรวจสอบผู้รับและจำนวนให้ถูกต้อง
+              ธุรกรรมที่ยืนยันแล้วอาจย้อนกลับไม่ได้
+            </p>
+            <button
+              className="primary-button"
+              type="button"
+              disabled={sending}
+              onClick={() => void sendPayment()}
+            >
+              {sending ? 'กำลังส่งคำขอ…' : 'ส่งคำขอให้ Safe ยืนยัน'}
+              {!sending && <span aria-hidden="true">→</span>}
+            </button>
+            <button
+              className="secondary-button"
+              type="button"
+              disabled={sending}
+              onClick={() => setDraft(null)}
+            >
+              กลับไปแก้ไข
+            </button>
+          </section>
+        </div>
+      )}
+    </main>
   )
 }
 
